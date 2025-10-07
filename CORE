@@ -1,0 +1,311 @@
+--[[  
+    Combat Client Script
+    ---------------------
+    This module manages client-side combat handling for the local player, including:
+    - Combo logic and animation sequencing
+    - Blocking and combat disabling
+    - Input management (M1 and F)
+    - UI feedback (combo counter)
+    - Interaction with server-side events (combatEvent, blockingEvent)
+    
+    The design goal is to handle input and feedback client-side for responsiveness, 
+    while delegating authoritative logic (damage, hit detection) to the server.
+--]]
+ 
+local Combat = {}
+local RunService = game:GetService("RunService")
+local UIS = game:GetService("UserInputService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Players = game:GetService("Players")
+local TweenService = game:GetService("TweenService")
+ 
+-- External data & services
+local CombatData = require(ReplicatedStorage.Modules.CombatData)
+local Assets = ReplicatedStorage:WaitForChild("Assets")
+local Events = ReplicatedStorage:WaitForChild("Remotes")
+local localPlayer = Players.LocalPlayer
+local combatEvent = Events.CombatEvent
+local blockingEvent = Events.BlockingEvent
+local Animations = ReplicatedStorage.Modules.AnimationsController.Animations.Combat
+local camera = workspace.CurrentCamera
+ 
+-- Core combat timing and flags
+local timeUntilComboResets = 1.5 -- how long until combo resets after inactivity
+local lastTimeClicked = tick() -- timestamp of last M1 click
+local MaxSequenceDelay = 2 -- delay window before combo resets forcefully
+local isHoldingM1 = false -- M1 hold state
+local uptiltFree = true -- prevents spam of uptilt move
+local jumpConnection -- prevents jump during specific moves
+ 
+----------------------------------------------------------------------------------------------------
+--// COMBO COUNTER UI SETUP
+----------------------------------------------------------------------------------------------------
+-- UI is entirely local; gives immediate feedback to the player on successful hits and combo count.
+-- Helps keep gameplay responsive and readable without relying on the server.
+local playerGui = localPlayer:WaitForChild("PlayerGui")
+local comboGui = Instance.new("ScreenGui")
+comboGui.Name = "ComboCounterUI"
+comboGui.Parent = playerGui
+ 
+local comboLabel = Instance.new("TextLabel")
+comboLabel.Size = UDim2.new(0, 200, 0, 50)
+comboLabel.Position = UDim2.new(0.5, -100, 0.8, 0)
+comboLabel.BackgroundTransparency = 1
+comboLabel.TextColor3 = Color3.new(1, 1, 1)
+comboLabel.TextStrokeTransparency = 0.5
+comboLabel.Font = Enum.Font.GothamBold
+comboLabel.TextScaled = true
+comboLabel.Text = ""
+comboLabel.Visible = false
+comboLabel.Parent = comboGui
+ 
+----------------------------------------------------------------------------------------------------
+--// COMBO UI BEHAVIOR
+----------------------------------------------------------------------------------------------------
+-- Visually responds when combos increase, scaling and recoloring dynamically.
+-- Provides instant feedback tied to player performance and rhythm.
+local function updateComboUI(newCombo)
+    comboLabel.Visible = true
+    comboLabel.Text = "Combo: " .. tostring(newCombo)
+ 
+    -- Increase visual intensity as combo count grows
+    if newCombo >= 4 then
+        comboLabel.TextColor3 = Color3.fromRGB(255, 80, 80) -- red at high combo
+    elseif newCombo >= 3 then
+        comboLabel.TextColor3 = Color3.fromRGB(255, 180, 0) -- orange mid combo
+    else
+        comboLabel.TextColor3 = Color3.fromRGB(255, 255, 255) -- default white
+    end
+ 
+    -- Small “pop” animation for feedback
+    comboLabel.TextSize = 42
+    TweenService:Create(comboLabel, TweenInfo.new(0.15, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {TextSize = 52}):Play()
+    task.delay(0.15, function()
+        TweenService:Create(comboLabel, TweenInfo.new(0.2), {TextSize = 42}):Play()
+    end)
+end
+ 
+-- Background loop that fades out combo UI after inactivity
+task.spawn(function()
+    while task.wait(0.1) do
+        local Character = localPlayer.Character
+        if Character and comboLabel.Visible then
+            if tick() - lastTimeClicked >= timeUntilComboResets then
+                -- Smooth fade-out when combo expires
+                TweenService:Create(comboLabel, TweenInfo.new(0.4), {TextTransparency = 1}):Play()
+                task.wait(0.5)
+                comboLabel.Visible = false
+                comboLabel.TextTransparency = 0
+            end
+        end
+    end
+end)
+ 
+----------------------------------------------------------------------------------------------------
+--// HELPER FUNCTIONS
+----------------------------------------------------------------------------------------------------
+-- Used to avoid ability spam; ensures each move respects its own cooldown timer.
+local function CheckCooldown(instance: Instance, cooldownName: string, cooldownTime: number)
+    return os.time() - (instance:GetAttribute(cooldownName) or 0) >= cooldownTime
+end
+ 
+-- Handles combo progression and looping back to 1 when max combo reached.
+-- Also sets “Maxed” to prevent immediate re-entry into next combo chain.
+local function changeCombo(character, ToolName)
+    local currentCombo = character:GetAttribute("Combo")
+    if currentCombo >= CombatData[ToolName].Combo then
+        character:SetAttribute("Combo", 1)
+        character:SetAttribute("Maxed", os.clock())
+    else
+        character:SetAttribute("Combo", currentCombo + 1)
+    end
+end
+ 
+-- Retrieves correct animation based on current combo and weapon/tool type.
+-- Keeps the animation sequencing modular and data-driven via CombatData.
+local function getAnimation(character, ToolName)
+    local currentCombo = character:GetAttribute("Combo")
+    for _, anim in Animations:GetChildren() do
+        if anim:IsA("Animation") then
+            if anim.Name == character:GetAttribute("ToolType") .. "_" .. currentCombo then
+                changeCombo(character, ToolName)
+                return anim
+            end
+        end
+    end
+end
+ 
+----------------------------------------------------------------------------------------------------
+--// MAIN COMBAT SEQUENCE
+----------------------------------------------------------------------------------------------------
+-- Handles M1 logic, animation playback, and server sync via CombatEvent.
+-- Ensures combat flow feels responsive by performing animation logic locally,
+-- then delegating hit detection and validation to the server.
+local function playCombatSequence()
+    local Character = localPlayer.Character or localPlayer.CharacterAdded:Wait()
+    local Humanoid = Character.Humanoid
+ 
+    -- Prevents conflicts with blocking or skill states
+    if Humanoid:GetAttribute("Blocking") or Humanoid:GetAttribute("DisableCombat") or Humanoid:GetAttribute("UsingSkill") or localPlayer.Dashing.Value then
+        return
+    end
+ 
+    while isHoldingM1 do
+        if CheckCooldown(localPlayer, Character:GetAttribute("ToolType"), CombatData[Character:GetAttribute("ToolType")].AtkSpeed)
+            and Character.Humanoid.Health > 0 then
+ 
+            local Cooldown = Character:GetAttribute(Character:GetAttribute("ToolType") .. 'Cooldown') or 0
+            local Maxed = Character:GetAttribute('Maxed')
+ 
+            -- Reset combo if player waited too long between hits
+            if tick() - lastTimeClicked >= timeUntilComboResets then
+                Character:SetAttribute('Combo', 1)
+            end
+            lastTimeClicked = tick()
+ 
+            -- Prevents chaining another attack too quickly after combo cap
+            if Maxed then
+                if os.clock() - Maxed < MaxSequenceDelay then
+                    return
+                end
+                Character:SetAttribute('Maxed', nil)
+            end
+ 
+            -- Enforces per-attack cooldown
+            if os.clock() - Cooldown < CombatData[Character:GetAttribute("ToolType")].AtkSpeed then
+                return
+            end
+ 
+            -- Prepare state: disable jumping during combo
+            if not jumpConnection then
+                jumpConnection = nil
+            end
+ 
+            if Character:GetAttribute("ToolType") then
+                local isFreefalling = Humanoid:GetState() == Enum.HumanoidStateType.Freefall
+                camera.Focus = Character.HumanoidRootPart.CFrame
+ 
+                -- Temporarily prevent jump movement for grounded combos
+                if not jumpConnection then
+                    jumpConnection = RunService.RenderStepped:Connect(function()
+                        Humanoid.JumpPower = 0
+                    end)
+                end
+ 
+                -- Load and play the appropriate combo animation
+                local anim = getAnimation(Character, Character:GetAttribute("ToolType"))
+                local track = Humanoid:LoadAnimation(anim)
+                track:Play()
+ 
+                -- When animation reaches "hitbox" marker, sync hit with server
+                track:GetMarkerReachedSignal("hitbox"):Connect(function()
+                    combatEvent:FireServer(Character:GetAttribute("ToolType"), Character:GetAttribute("Combo"))
+                    updateComboUI(Character:GetAttribute("Combo"))
+                    camera.CameraSubject = Humanoid
+                end)
+ 
+                -- Downslam (aerial finisher) - triggers when attacking midair on first combo
+                if isFreefalling and Character:GetAttribute("Combo") == 1 then
+                    local downslamTrack = Humanoid:LoadAnimation(Animations.Fist_7)
+                    downslamTrack:Play()
+                    for _, v in pairs(Humanoid:GetPlayingAnimationTracks()) do
+                        if v.Name ~= "Fist_7" then v:Stop() end
+                    end
+                    downslamTrack:GetMarkerReachedSignal("hitbox"):Connect(function()
+                        combatEvent:FireServer(Character:GetAttribute("ToolType"), Character:GetAttribute("Combo"), "Downslam")
+                    end)
+                    Character:SetAttribute("Combo", 1)
+                    Character:SetAttribute('Maxed', os.clock())
+                end
+ 
+                -- Uptilt (ground launcher) triggered by pressing Space on first combo
+                if UIS:IsKeyDown(Enum.KeyCode.Space) and uptiltFree and Character:GetAttribute("Combo") == 1 and not isFreefalling then
+                    local uptiltTrack = Humanoid:LoadAnimation(Animations.Fist_6)
+                    uptiltTrack:Play()
+                    for _, v in pairs(Humanoid:GetPlayingAnimationTracks()) do
+                        if v.Name ~= "Fist_6" then v:Stop() end
+                    end
+                    combatEvent:FireServer(Character:GetAttribute("ToolType"), Character:GetAttribute("Combo"), "Uptilt")
+                    uptiltFree = false
+                    Character:SetAttribute("Combo", 1)
+                    Character:SetAttribute('Maxed', os.clock())
+ 
+                    -- Lock jumping to keep player grounded during the move
+                    Humanoid.JumpPower = 0
+                    Humanoid:SetStateEnabled(Enum.HumanoidStateType.Jumping, false)
+ 
+                    -- Prevents manual jump inputs from interfering
+                    local jumpLockConn
+                    jumpLockConn = RunService.Heartbeat:Connect(function()
+                        if Humanoid.Jump then Humanoid.Jump = false end
+                    end)
+ 
+                    -- Restore jumping after short delay
+                    task.delay(2, function()
+                        if jumpLockConn then jumpLockConn:Disconnect() jumpLockConn = nil end
+                        Humanoid.JumpPower = 50
+                        Humanoid:SetStateEnabled(Enum.HumanoidStateType.Jumping, true)
+                    end)
+                end
+            end
+ 
+            Character:SetAttribute(Character:GetAttribute("ToolType") .. 'Cooldown', os.clock())
+        end
+ 
+        -- Wait for attack speed delay before checking again (prevents M1 spam)
+        task.wait(CombatData[Character:GetAttribute("ToolType")].AtkSpeed)
+    end
+end
+ 
+----------------------------------------------------------------------------------------------------
+--// INPUT HANDLING
+----------------------------------------------------------------------------------------------------
+-- Connects user input to combat flow.
+-- M1 (MouseButton1): performs attack chain
+-- F: toggles blocking state
+UIS.InputBegan:Connect(function(Input, gpe)
+    if gpe then return end
+    local Character = localPlayer.Character or localPlayer.CharacterAdded:Wait()
+    local Humanoid = Character.Humanoid
+ 
+    -- Handle attack input
+    if Input.UserInputType == Enum.UserInputType.MouseButton1 then
+        Humanoid:SetAttribute("DisableBlocking", true)
+        isHoldingM1 = true
+        playCombatSequence()
+    end
+ 
+    -- Handle block input
+    if Input.KeyCode == Enum.KeyCode.F then
+        if Humanoid:GetAttribute("UsingSkill") then return end
+        Humanoid:SetAttribute("DisableCombat", true)
+        Character:SetAttribute("Blocking", true)
+        blockingEvent:FireServer("Begin")
+    end
+end)
+ 
+UIS.InputEnded:Connect(function(Input, gpe)
+    local Character = localPlayer.Character or localPlayer.CharacterAdded:Wait()
+    local Humanoid = Character.Humanoid
+ 
+    -- Stop attack when M1 released
+    if Input.UserInputType == Enum.UserInputType.MouseButton1 then
+        Humanoid:SetAttribute("DisableBlocking", false)
+        isHoldingM1 = false
+        uptiltFree = true
+    end
+ 
+    -- Stop blocking when F released
+    if Input.KeyCode == Enum.KeyCode.F then
+        if Humanoid:GetAttribute("UsingSkill") then return end
+        Humanoid:SetAttribute("DisableCombat", false)
+        Humanoid.JumpPower = 50
+        Character:SetAttribute("Blocking", false)
+        blockingEvent:FireServer("End")
+    end
+end)
+ 
+----------------------------------------------------------------------------------------------------
+-- End of Combat Module
+----------------------------------------------------------------------------------------------------
+return Combat
